@@ -4,7 +4,7 @@
 
 local MOD = "GatherMarker"
 local COLLECTION = "Hoarder Deluxe"
-local VERSION = "1.0.0"
+local VERSION = "1.0.1"
 local CONFIG_FILE = "GatherMarker.json"
 local TAG = "[GatherMarker] "
 
