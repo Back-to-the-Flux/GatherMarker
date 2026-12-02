@@ -7,3 +7,6 @@
 README.md export-ignore
 LICENSE export-ignore
 CHANGELOG.md export-ignore
+# icon build script and SVG sources (see README, Credits)
+tools export-ignore
+*.png binary

@@ -1,0 +1,8 @@
+GatherMarker marker icons
+
+Adapted (recoloured, outlined and resized) from icons made by Lorc and Delapouite,
+available on https://game-icons.net, licensed under CC BY 3.0
+(https://creativecommons.org/licenses/by/3.0/).
+
+Lorc: Broken skull, Crown coin, Crystal growth, Swap bag, Daisy, Grapes, Crossed bones, Gold scarab.
+Delapouite: Chest, Stone pile, Herbs bundle, Potato, Log, Double fish.
