@@ -4,7 +4,7 @@
 
 local MOD = "GatherMarker"
 local COLLECTION = "Hoarder Deluxe"
-local VERSION = "1.0.1"
+local VERSION = "1.1.0"
 local CONFIG_FILE = "GatherMarker.json"
 local TAG = "[GatherMarker] "
 
@@ -28,21 +28,27 @@ local defaults = {
     label_range = 15.0,          -- names/distances shown inside this range
     show_names = true,
     show_distance = true,
-    marker_size = 7.0,           -- pixels at ~10m
+    marker_size = 10.0,          -- pixels while fully visible
     scale_with_distance = true,
     height_offset = 0.6,         -- meters above the object's origin
     scan_interval = 2.0,         -- seconds between full scene scans
     show_uninitialized = false,  -- show gather spots that are still loading (state unknown)
     config_version = 2,
     detailed_icons = true,       -- picture icons (skull, leaf, crystal...) instead of simple shapes
+    image_icons = true,          -- themed image icons; needs the REFramework Direct2D plugin
+    icon_style = "tinted",       -- image icons: "tinted" (category colour), "plain" (parchment), "framed" (dark plate)
+    fade_distance = 15.0,        -- meters; closer than this, fading markers are solid
+    fade_min = 0.0,              -- opacity left at the very edge of the range (0 = fades in from nothing)
+    fade_curve = 4.0,            -- 1 = linear; higher keeps distant markers fainter for longer
+    max_opacity = 0.85,          -- opacity of a fully visible marker
     categories = {
-        corpse = { enabled = true, color = 0xFF00D7FF }, -- ABGR: gold (same as CorpseLootMarker)
-        token  = { enabled = true, color = 0xFFFF60D0, range = 100.0 }, -- ABGR: violet; own range
-        plant = { enabled = true, color = 0xFF50D050 }, -- ABGR: green
-        ore   = { enabled = true, color = 0xFF3C8CE6 }, -- ABGR: copper/orange
-        other = { enabled = true, color = 0xFFD2C8B4 }, -- ABGR: pale blue-grey
-        item  = { enabled = true, color = 0xFFFFE070 }, -- ABGR: light sky blue
-        chest = { enabled = true, color = 0xFF2AB0FF }, -- ABGR: amber gold
+        corpse = { enabled = true, color = 0xFF00D7FF, fade = true }, -- ABGR: gold (same as CorpseLootMarker)
+        token  = { enabled = true, color = 0xFFFF60D0, range = 100.0, fade = false }, -- ABGR: violet; own range
+        plant = { enabled = true, color = 0xFF50D050, fade = true }, -- ABGR: green
+        ore   = { enabled = true, color = 0xFF3C8CE6, fade = true }, -- ABGR: copper/orange
+        other = { enabled = true, color = 0xFFD2C8B4, fade = true }, -- ABGR: pale blue-grey
+        item  = { enabled = true, color = 0xFFFFE070, fade = true }, -- ABGR: light sky blue
+        chest = { enabled = true, color = 0xFF2AB0FF, fade = true }, -- ABGR: amber gold
     },
 }
 
@@ -126,6 +132,7 @@ local ICON_BY_NAME = {
 }
 local ICON_BY_CATEGORY = {
     corpse = "skull", plant = "leaf", ore = "crystal", other = "debris", item = "sack",
+    token = "token", chest = "chest", -- image icons only; the built-in set draws these as simple shapes
 }
 
 -- Loose item pickups (gm82_000 family, class app.Gm82_000 with an ItemFallController).
@@ -631,7 +638,58 @@ local function darken(color, factor)
     return (a << 24) | (b << 16) | (g << 8) | r
 end
 
+-- Distance fade. `fade` is set per marker in the draw loop and every shape's
+-- alpha is scaled by it through fa(), so one marker fades as a whole.
+local fade = 1.0
+
+-- 0 while closer than Fully Visible Within, rising to 1 at the edge of the range.
+-- Drives both the fade and the shrinking of distant markers.
+local function far_amount(dist, range)
+    local start = math.max(0.0, settings.fade_distance or defaults.fade_distance)
+    if dist <= start or start >= range then return 0.0 end
+    return math.min(1.0, (dist - start) / (range - start))
+end
+
+local function max_opacity()
+    return math.min(1.0, math.max(0.05, settings.max_opacity or defaults.max_opacity))
+end
+
+-- Opacity eases in rather than rising linearly: a marker coming into range
+-- stays faint at first, then strengthens as it nears Fully Visible Within.
+local function fade_factor(dist, range)
+    local floor = math.min(1.0, math.max(0.0, settings.fade_min or defaults.fade_min))
+    local curve = math.max(0.1, settings.fade_curve or defaults.fade_curve)
+    local visible = (1.0 - far_amount(dist, range)) ^ curve
+    return max_opacity() * (floor + (1.0 - floor) * visible)
+end
+
+local function fa(color)
+    if fade >= 1.0 then return color end
+    return (math.floor(((color >> 24) & 0xFF) * fade) << 24) | (color & 0x00FFFFFF)
+end
+
+-- Optional image icons through the REFramework Direct2D plugin (reframework-d2d).
+-- Without the plugin `d2d` is nil and everything is drawn with REFramework's own
+-- draw.* as before. While R.pass is set we are inside the plugin's draw callback,
+-- where draw.* shapes must not be used, so the helpers below switch to d2d.*.
+local R = {
+    available = d2d ~= nil and d2d.register ~= nil,
+    ready = false,       -- init ran and loaded at least one image
+    pass = false,        -- currently inside the d2d draw callback
+    images = {},         -- icon name -> { { size, image }, ... } smallest first
+    tints = {},          -- icon name -> layer key (o k r g b c m y w) -> same kind of list
+    image_count = 0,
+    font = nil,
+}
+
+-- The mod's colours are ABGR (REFramework draw.*); d2d wants ARGB.
+local function argb(c)
+    return (c & 0xFF00FF00) | ((c >> 16) & 0xFF) | ((c & 0xFF) << 16)
+end
+
 local function filled_quad(x1, y1, x2, y2, x3, y3, x4, y4, color)
+    color = fa(color)
+    if R.pass then pcall(d2d.fill_quad, x1, y1, x2, y2, x3, y3, x4, y4, argb(color)) return end
     if draw.filled_quad and pcall(draw.filled_quad, x1, y1, x2, y2, x3, y3, x4, y4, color) then return end
     if draw.filled_rect then
         local minx, maxx = math.min(x1, x2, x3, x4), math.max(x1, x2, x3, x4)
@@ -640,11 +698,27 @@ local function filled_quad(x1, y1, x2, y2, x3, y3, x4, y4, color)
     end
 end
 
-local function outline_quad(x1, y1, x2, y2, x3, y3, x4, y4, color)
-    pcall(draw.line, x1, y1, x2, y2, color)
-    pcall(draw.line, x2, y2, x3, y3, color)
-    pcall(draw.line, x3, y3, x4, y4, color)
-    pcall(draw.line, x4, y4, x1, y1, color)
+local function ln(x1, y1, x2, y2, c, thick)
+    if R.pass then pcall(d2d.line, x1, y1, x2, y2, thick or 1, argb(fa(c))) return end
+    pcall(draw.line, x1, y1, x2, y2, fa(c))
+end
+
+local function circ(x, y, r, c, segs)
+    if R.pass then pcall(d2d.fill_circle, x, y, r, argb(fa(c))) return end
+    if draw.filled_circle and pcall(draw.filled_circle, x, y, r, fa(c), segs or 14) then return end
+    filled_quad(x, y - r, x + r, y, x, y + r, x - r, y, c)
+end
+
+local function ring(x, y, r, c, segs, thick)
+    if R.pass then pcall(d2d.circle, x, y, r, thick or 1, argb(fa(c))) return end
+    if draw.outline_circle then pcall(draw.outline_circle, x, y, r, fa(c), segs or 18) end
+end
+
+local function outline_quad(x1, y1, x2, y2, x3, y3, x4, y4, color, thick)
+    ln(x1, y1, x2, y2, color, thick)
+    ln(x2, y2, x3, y3, color, thick)
+    ln(x3, y3, x4, y4, color, thick)
+    ln(x4, y4, x1, y1, color, thick)
 end
 
 -- A distinct shape per category so markers read without relying on color alone:
@@ -663,7 +737,7 @@ local function draw_marker(category, x, y, s, color)
         filled_quad(x - long, y, x, y - short, x + long, y, x, y + short, color)
         outline_quad(x, y - long, x + short, y, x, y + long, x - short, y, edge)
         outline_quad(x - long, y, x, y - short, x + long, y, x, y + short, edge)
-        if draw.filled_circle then pcall(draw.filled_circle, x, y, s * 0.35, with_alpha(0x00FFFFFF, 220), 10) end
+        if draw.filled_circle then circ(x, y, s * 0.35, with_alpha(0x00FFFFFF, 220), 10) end
         return
     end
 
@@ -682,18 +756,18 @@ local function draw_marker(category, x, y, s, color)
     end
 
     if category == "item" and draw.filled_circle then
-        pcall(draw.filled_circle, x, y, s * 1.15, shadow, 16)
-        pcall(draw.filled_circle, x, y, s * 0.95, color, 16)
-        pcall(draw.filled_circle, x, y, s * 0.5, with_alpha(darken(color, 0.25), 230), 12)
-        if draw.outline_circle then pcall(draw.outline_circle, x, y, s * 0.95, edge, 16) end
+        circ(x, y, s * 1.15, shadow, 16)
+        circ(x, y, s * 0.95, color, 16)
+        circ(x, y, s * 0.5, with_alpha(darken(color, 0.25), 230), 12)
+        ring(x, y, s * 0.95, edge, 16)
         return
     end
 
     if category == "plant" and draw.filled_circle then
-        pcall(draw.filled_circle, x, y, s * 1.25, shadow, 16)
-        pcall(draw.filled_circle, x, y, s, color, 16)
-        if draw.outline_circle then pcall(draw.outline_circle, x, y, s, edge, 16) end
-        pcall(draw.filled_circle, x - s * 0.3, y - s * 0.3, s * 0.3, with_alpha(0x00FFFFFF, 120), 8)
+        circ(x, y, s * 1.25, shadow, 16)
+        circ(x, y, s, color, 16)
+        ring(x, y, s, edge, 16)
+        circ(x - s * 0.3, y - s * 0.3, s * 0.3, with_alpha(0x00FFFFFF, 120), 8)
         return
     end
 
@@ -702,7 +776,7 @@ local function draw_marker(category, x, y, s, color)
         filled_quad(x - h - 2, y - h - 2, x + h + 2, y - h - 2, x + h + 2, y + h + 2, x - h - 2, y + h + 2, shadow)
         filled_quad(x - h, y - h, x + h, y - h, x + h, y + h, x - h, y + h, color)
         outline_quad(x - h, y - h, x + h, y - h, x + h, y + h, x - h, y + h, edge)
-        pcall(draw.line, x - h, y - h * 0.15, x + h, y - h * 0.15, edge) -- lid seam
+        ln(x - h, y - h * 0.15, x + h, y - h * 0.15, edge) -- lid seam
         return
     end
 
@@ -723,20 +797,9 @@ local function lighten(color, t)
     return (a << 24) | (b << 16) | (g << 8) | r
 end
 
-local function circ(x, y, r, c)
-    if draw.filled_circle and pcall(draw.filled_circle, x, y, r, c, 14) then return end
-    filled_quad(x, y - r, x + r, y, x, y + r, x - r, y, c)
-end
-
-local function ring(x, y, r, c)
-    if draw.outline_circle then pcall(draw.outline_circle, x, y, r, c, 18) end
-end
-
 local function tri(x1, y1, x2, y2, x3, y3, c)
     filled_quad(x1, y1, x2, y2, x3, y3, x3, y3, c)
 end
-
-local function ln(x1, y1, x2, y2, c) pcall(draw.line, x1, y1, x2, y2, c) end
 
 local function rect(x, y, w, h, c)
     filled_quad(x, y, x + w, y, x + w, y + h, x, y + h, c)
@@ -898,18 +961,184 @@ local function draw_icon(icon, x, y, s, color)
     return true
 end
 
-local function draw_label(text, x, y, color)
+-- ===== Image icons (Direct2D) =====
+-- A parchment-gold glyph (PNG, see tools/) on a dark plate. The plate's rim is
+-- drawn in the category's colour and its shape differs per category, so the
+-- colour pickers still work and kinds stay distinguishable at a glance:
+-- corpse = diamond, chest = square, item = rounded square, token = circle with
+-- compass points, everything gathered = circle.
+
+local PLATE = 0x000C1218    -- ABGR: warm near-black
+local HAIRLINE = 0x004A7C9C -- ABGR: dim gold, inside the coloured rim
+local FRAME_BY_CATEGORY = { corpse = "diamond", chest = "square", item = "rounded", token = "token" }
+
+local function pick_image(set, px)
+    for _, v in ipairs(set) do
+        if v[1] >= px then return v[2] end
+    end
+    return set[#set][2]
+end
+
+-- Returns the distance from the marker's centre to its lower edge (for the
+-- label), or false when this icon has no image so the caller can fall back.
+local function draw_image_icon(entry, x, y, s, color)
+    local set = R.images[entry.icon]
+    if not set then return false end
+
+    local frame = FRAME_BY_CATEGORY[entry.category]
+    local r = s * 1.6                       -- same footprint as the built-in badge
+    local rim = math.max(1.5, r * 0.11)
+    local shadow = with_alpha(0x00000000, 120)
+    local plate = with_alpha(PLATE, 215)
+    local edge = with_alpha(color, 235)
+    local hair = with_alpha(HAIRLINE, 150)
+    local glyph, bottom = r * 0.74, r       -- glyph half-size; lower edge of the frame
+
+    if frame == "diamond" then
+        local d = r * 1.3
+        bottom, glyph = d, r * 0.70
+        filled_quad(x, y - d - 2, x + d + 2, y, x, y + d + 2, x - d - 2, y, shadow)
+        filled_quad(x, y - d, x + d, y, x, y + d, x - d, y, plate)
+        outline_quad(x, y - d, x + d, y, x, y + d, x - d, y, edge, rim)
+        local i = d - rim * 1.6
+        outline_quad(x, y - i, x + i, y, x, y + i, x - i, y, hair, 1)
+    elseif frame == "square" or frame == "rounded" then
+        local h = r * 0.94
+        local corner = (frame == "rounded") and h * 0.38 or h * 0.08
+        glyph = (frame == "rounded") and r * 0.68 or r * 0.74
+        pcall(d2d.fill_rounded_rect, x - h - 1.5, y - h - 1.5, h * 2 + 3, h * 2 + 3, corner, corner, argb(fa(shadow)))
+        pcall(d2d.fill_rounded_rect, x - h, y - h, h * 2, h * 2, corner, corner, argb(fa(plate)))
+        pcall(d2d.rounded_rect, x - h, y - h, h * 2, h * 2, corner, corner, rim, argb(fa(edge)))
+        local i = h - rim * 1.4
+        local ic = math.max(0, corner - rim * 1.4)
+        pcall(d2d.rounded_rect, x - i, y - i, i * 2, i * 2, ic, ic, 1, argb(fa(hair)))
+    else
+        if frame == "token" then
+            -- Seeker's Tokens: larger, with compass points and a slow glow so
+            -- they stand out from everything else.
+            r = r * 1.2
+            rim = math.max(2.0, r * 0.13)
+            glyph, bottom = r * 0.74, r * 1.5
+            local pulse = 0.5 + 0.5 * math.sin(os.clock() * 2.4)
+            ring(x, y, r + rim * 1.6, with_alpha(color, 50 + 70 * pulse), nil, rim * 1.6)
+            local tip, base, half = r * 1.5, r * 1.04, r * 0.2
+            filled_quad(x, y - tip, x + half, y - base, x - half, y - base, x - half, y - base, edge)
+            filled_quad(x, y + tip, x + half, y + base, x - half, y + base, x - half, y + base, edge)
+            filled_quad(x - tip, y, x - base, y - half, x - base, y + half, x - base, y + half, edge)
+            filled_quad(x + tip, y, x + base, y - half, x + base, y + half, x + base, y + half, edge)
+        end
+        circ(x, y, r + 1.5, shadow)
+        circ(x, y, r, plate)
+        ring(x, y, r - rim * 0.5, edge, nil, rim)
+        ring(x, y, r - rim * 1.5, hair, nil, 1)
+    end
+
+    -- 6th argument (opacity) needs reframework-d2d 1.4.0+; older builds ignore it.
+    pcall(d2d.image, pick_image(set, glyph * 2), x - glyph, y - glyph, glyph * 2, glyph * 2, fade + 0.0)
+    return bottom
+end
+
+-- Frameless styles: just the glyph with a dark outline, no plate. d2d can only
+-- change an image's opacity, not its colour, so "tinted" builds the category's
+-- colour by layering flat fills in the 8 pure colours (black, white, and the
+-- primaries and secondaries): any colour is a weighted mix of at most four.
+local mix_cache = {}
+
+local function tint_mix(color)
+    local key = color & 0x00FFFFFF
+    local mix = mix_cache[key]
+    if mix then return mix end
+    local ch = {
+        { "r", (color & 0xFF) / 255 },
+        { "g", ((color >> 8) & 0xFF) / 255 },
+        { "b", ((color >> 16) & 0xFF) / 255 },
+    }
+    table.sort(ch, function(a, b) return a[2] > b[2] end)
+    local SECONDARY = { rg = "y", gr = "y", rb = "m", br = "m", gb = "c", bg = "c" }
+    local hi, mid, lo = ch[1][2], ch[2][2], ch[3][2]
+    mix = {}
+    for _, layer in ipairs({
+        { "k", 1.0 - hi }, { "w", lo },
+        { SECONDARY[ch[1][1] .. ch[2][1]], mid - lo }, { ch[1][1], hi - mid },
+    }) do
+        if layer[2] > 0.004 then mix[#mix + 1] = layer end
+    end
+    -- Biggest share last (on top): closest colour if a plugin build ignores opacity.
+    table.sort(mix, function(a, b) return a[2] < b[2] end)
+    mix_cache[key] = mix
+    return mix
+end
+
+local function draw_frameless_icon(entry, x, y, s, color, tinted)
+    local layers = R.tints[entry.icon]
+    local base = R.images[entry.icon]
+    if not layers or not layers.o then return false end
+    if tinted then
+        for _, layer in ipairs(tint_mix(color)) do
+            if not layers[layer[1]] then return false end
+        end
+    elseif not base then
+        return false
+    end
+
+    local token = entry.category == "token"
+    local h = s * (token and 1.9 or 1.45)   -- glyph half-size
+    local px = h * 2
+    if token then
+        -- Seeker's Tokens: larger, with a slow pulsing ring so they stand out.
+        local pulse = 0.5 + 0.5 * math.sin(os.clock() * 2.4)
+        ring(x, y, h * 1.02, with_alpha(color, 70 + 110 * pulse), nil, math.max(1.5, h * 0.09))
+    end
+
+    -- Opacity (6th argument) needs reframework-d2d 1.4.0+.
+    pcall(d2d.image, pick_image(layers.o, px), x - h, y - h, px, px, fade + 0.0)
+    if tinted then
+        -- Layer opacities so the stack ends up as the wanted mix at `fade` overall.
+        local mix = tint_mix(color)
+        local through = 1.0
+        local opacity = {}
+        for i = #mix, 1, -1 do
+            local o = math.min(1.0, fade * mix[i][2] / math.max(through, 0.001))
+            opacity[i] = o
+            through = through * (1.0 - o)
+        end
+        for i, layer in ipairs(mix) do
+            pcall(d2d.image, pick_image(layers[layer[1]], px), x - h, y - h, px, px, opacity[i] + 0.0)
+        end
+    else
+        pcall(d2d.image, pick_image(base, px), x - h, y - h, px, px, fade + 0.0)
+    end
+    return h * 0.92
+end
+
+-- cx is the horizontal centre of the text.
+local function draw_label(text, cx, y, color)
+    if R.pass then
+        if not R.font then return end
+        local w = #text * 6.4
+        local ok, tw = pcall(R.font.measure, R.font, text)
+        if ok and tw then w = tw end
+        pcall(d2d.text, R.font, text, cx - w * 0.5 + 1, y + 1, 0xC0000000)
+        pcall(d2d.text, R.font, text, cx - w * 0.5, y, argb(color))
+        return
+    end
     if not draw.text then return end
+    local x = cx - #text * 3.2
     pcall(draw.text, text, x + 1, y + 1, 0xC0000000)
     pcall(draw.text, text, x, y, color)
 end
 
 
-local function update_and_draw()
-    if not settings.enabled then return end
+-- True when markers are drawn by the Direct2D callback instead of re.on_frame.
+local function images_active()
+    return settings.image_icons and R.available and R.ready
+end
+
+local function update()
+    if not settings.enabled then return nil end
 
     local player_pos = get_player_position()
-    if not player_pos then return end
+    if not player_pos then return nil end
 
     local now = os.clock()
     if force_scan or now >= next_scan_at then
@@ -917,8 +1146,13 @@ local function update_and_draw()
         next_scan_at = now + math.max(0.5, settings.scan_interval or defaults.scan_interval)
         scan(player_pos)
     end
+    return player_pos
+end
 
+local function draw_markers(player_pos)
+    if not settings.enabled or not player_pos then return end
     if menu_is_open() then return end
+    local now = os.clock()
 
     local cam_pos = get_camera_position(player_pos)
 
@@ -939,20 +1173,41 @@ local function update_and_draw()
                     local s = settings.marker_size
                     if settings.scale_with_distance then
                         local cam_dist = math.sqrt(dist_sq(entry.pos, cam_pos))
-                        s = s * math.min(1.6, math.max(0.55, 10.0 / math.max(cam_dist, 0.1)))
+                        -- Full size out to Fully Visible Within, shrinking to 0.55x at the
+                        -- edge of the range; a little bigger when very close.
+                        local near = math.min(1.6, math.max(1.0, 10.0 / math.max(cam_dist, 0.1)))
+                        s = s * near * (1.0 - 0.45 * far_amount(math.sqrt(d2), cat.range or range))
                     end
-                    -- Icons get a slightly larger unit than simple shapes so their detail reads.
-                    local drawn = settings.detailed_icons and entry.icon
-                        and draw_icon(entry.icon, screen.x, screen.y, s * 1.2, cat.color)
-                    if not drawn then draw_marker(entry.category, screen.x, screen.y, s, cat.color) end
-                    if drawn then s = s * 1.2 * 1.6 end -- push the label below the badge
+                    fade = cat.fade and fade_factor(math.sqrt(d2), cat.range or range) or max_opacity()
+                    -- Image icons first (Direct2D pass only), then the built-in picture
+                    -- icons, then simple shapes. Icons get a slightly larger unit than
+                    -- simple shapes so their detail reads.
+                    local bottom = false
+                    if R.pass and entry.icon then
+                        local style = settings.icon_style
+                        if style ~= "framed" then
+                            bottom = draw_frameless_icon(entry, screen.x, screen.y, s * 1.2, cat.color, style ~= "plain")
+                        end
+                        if not bottom then
+                            bottom = draw_image_icon(entry, screen.x, screen.y, s * 1.2, cat.color)
+                        end
+                    end
+                    if bottom then
+                        s = bottom
+                    else
+                        local drawn = settings.detailed_icons and entry.icon
+                            and draw_icon(entry.icon, screen.x, screen.y, s * 1.2, cat.color)
+                        if not drawn then draw_marker(entry.category, screen.x, screen.y, s, cat.color) end
+                        if drawn then s = s * 1.2 * 1.6 end -- push the label below the badge
+                    end
+                    fade = 1.0 -- labels stay solid
 
                     if d2 <= label_sq and (settings.show_names or settings.show_distance) then
                         local parts = {}
                         if settings.show_names then parts[#parts + 1] = entry.name end
                         if settings.show_distance then parts[#parts + 1] = string.format("%dm", math.floor(math.sqrt(d2) + 0.5)) end
                         local text = table.concat(parts, "  ")
-                        draw_label(text, screen.x - #text * 3.2, screen.y + s + 4, 0xFFFFFFFF)
+                        draw_label(text, screen.x, screen.y + s + 4, 0xFFFFFFFF)
                     end
                 end
             end
@@ -976,9 +1231,61 @@ do
 end
 
 re.on_frame(function()
-    local ok, err = pcall(update_and_draw)
+    local ok, err = pcall(function()
+        local player_pos = update()
+        if not images_active() then draw_markers(player_pos) end
+    end)
+    fade = 1.0
     if not ok then log.error(TAG .. tostring(err)) end
 end)
+
+-- Direct2D: load the icon images and take over drawing while they are in use.
+-- init runs again after a device reset, so it rebuilds everything. An error
+-- inside init would pop a message box, hence the pcalls.
+local ICON_NAMES = { "skull", "token", "chest", "crystal", "sack", "debris", "leaf",
+    "flower", "fruit", "root", "bark", "bones", "fish", "beetle" }
+local ICON_SIZES = { 24, 48, 96 }
+local TINT_LAYERS = { "o", "k", "r", "g", "b", "c", "m", "y", "w" }
+
+if R.available then
+    local ok, err = pcall(d2d.register, function()
+        R.ready, R.images, R.tints, R.image_count, R.font = false, {}, {}, 0, nil
+        local function load_set(pattern, ...)
+            local set = {}
+            for _, size in ipairs(ICON_SIZES) do
+                local okl, img = pcall(d2d.Image.new, string.format(pattern, ...) .. "_" .. size .. ".png")
+                if okl and img then
+                    set[#set + 1] = { size, img }
+                    R.image_count = R.image_count + 1
+                end
+            end
+            return #set > 0 and set or nil
+        end
+        for _, name in ipairs(ICON_NAMES) do
+            R.images[name] = load_set("GatherMarker/%s", name)
+            local layers = {}
+            for _, key in ipairs(TINT_LAYERS) do
+                layers[key] = load_set("GatherMarker/tint/%s_%s", name, key)
+            end
+            R.tints[name] = layers
+        end
+        local okf, font = pcall(d2d.Font.new, "Segoe UI", 14, true)
+        if okf then R.font = font end
+        R.ready = R.image_count > 0
+        pcall(log.info, TAG .. "Direct2D icons: " .. R.image_count .. " images loaded")
+    end, function()
+        if not images_active() then return end
+        R.pass = true
+        local okd, errd = pcall(draw_markers, get_player_position())
+        R.pass = false
+        fade = 1.0
+        if not okd then log.error(TAG .. tostring(errd)) end
+    end)
+    if not ok then
+        R.available = false
+        log.error(TAG .. "Direct2D register failed: " .. tostring(err))
+    end
+end
 
 -- ===== REFramework menu =====
 
@@ -1038,6 +1345,11 @@ local CATEGORY_TIPS = {
     other  = "Bark, bones, debris, fishing spots and golden trove beetles.",
 }
 local LOOT_GROUP = { "corpse", "chest", "item", "token" }
+local ICON_STYLES = {
+    { "tinted", "Tinted", "Just the picture, in the category's colour." },
+    { "plain", "Plain", "Just the picture, in parchment gold. Category colours are not shown." },
+    { "framed", "Framed", "Parchment picture on a dark plate, rimmed in the category's colour." },
+}
 local GATHER_GROUP = { "plant", "ore", "other" }
 
 local function category_row(key)
@@ -1047,11 +1359,10 @@ local function category_row(key)
     tip("Marker colour")
     imgui.same_line()
     check(CATEGORY_LABEL[key] .. "##cat_" .. key, cat, "enabled", CATEGORY_TIPS[key])
-    if cat.range and cat.enabled then
-        indent(true)
-        slider("Range##range_" .. key, cat, "range", 5.0, 250.0, "%.0f m",
-            "How far away these are marked (overrides Marker Range).")
-        indent(false)
+    if cat.enabled then
+        imgui.same_line()
+        check("Fade##fade_" .. key, cat, "fade",
+            "On: these markers grow fainter toward the edge of their range. Off: always fully solid.")
     end
 end
 
@@ -1080,6 +1391,16 @@ re.on_draw_ui(function()
 
     -- 1. What to mark
     if section("What to Mark", true) then
+        slider("Marker Range", settings, "marker_range", 5.0, 150.0, "%.0f m",
+            "How far away things are marked. Seeker's Tokens use their own range.")
+        for _, key in ipairs(CATEGORY_ORDER) do
+            local cat = settings.categories[key]
+            if cat.range then
+                slider(CATEGORY_LABEL[key] .. " Range##range_" .. key, cat, "range", 5.0, 250.0, "%.0f m",
+                    "These are marked out to this distance instead of Marker Range.")
+            end
+        end
+        spacing()
         heading("Loot")
         for _, key in ipairs(LOOT_GROUP) do category_row(key) end
         spacing()
@@ -1100,14 +1421,43 @@ re.on_draw_ui(function()
 
     -- 2. How markers look
     if section("Marker Appearance", false) then
+        check("Image Icons", settings, "image_icons",
+            "Themed icons on dark framed plates. Needs the REFramework Direct2D plugin (1.4.0 or newer).")
+        if not R.available then
+            imgui.text("  REFramework Direct2D not installed: using built-in icons.")
+        elseif not R.ready then
+            imgui.text("  Direct2D icons not loaded: using built-in icons.")
+        elseif settings.image_icons then
+            imgui.text(string.format("  Direct2D ready, %d images.", R.image_count))
+            tip("If markers trail behind the camera, raise Max Update Rate under REFramework D2D in this menu.")
+            indent(true)
+            for i, style in ipairs(ICON_STYLES) do
+                if i > 1 then imgui.same_line() end
+                local c, v = imgui.checkbox(style[2] .. "##icon_style", settings.icon_style == style[1])
+                if c and v then settings.icon_style = style[1]; dirty = true end
+                tip(style[3])
+            end
+            indent(false)
+        end
         check("Detailed Icons", settings, "detailed_icons",
-            "Picture icons (skull, leaf, crystal...). Off = simple coloured shapes.")
-        slider("Marker Size", settings, "marker_size", 2.0, 30.0, "%.1f px", "Icon size at about 10 m.")
-        check("Scale With Distance", settings, "scale_with_distance", "Bigger when close, smaller when far.")
+            "Built-in picture icons (skull, leaf, crystal...), used when Image Icons is off or unavailable. "
+            .. "Off = simple coloured shapes.")
+        slider("Marker Size", settings, "marker_size", 2.0, 30.0, "%.1f px", "Icon size while fully visible.")
+        check("Scale With Distance", settings, "scale_with_distance",
+            "Full size within Fully Visible Within, shrinking toward Marker Range. A little bigger up close.")
         slider("Height Above Object", settings, "height_offset", 0.0, 3.0, "%.1f m",
             "Lift markers so they float above the thing they mark.")
-        slider("Marker Range", settings, "marker_range", 5.0, 150.0, "%.0f m",
-            "How far away things are marked. Seeker's Tokens use their own range.")
+        slider("Fully Visible Within", settings, "fade_distance", 0.0, 150.0, "%.0f m",
+            "Markers closer than this are full size and solid. Beyond it they shrink (Scale With "
+            .. "Distance) and, for categories with Fade ticked, fade toward Marker Range.")
+        slider("Max Opacity", settings, "max_opacity", 0.05, 1.0, "%.2f",
+            "How solid a fully visible marker is. Below 1 lets a little of the world show through.")
+        slider("Faintest", settings, "fade_min", 0.0, 1.0, "%.2f",
+            "How visible a fading marker still is at the very edge of Marker Range, as a share of "
+            .. "Max Opacity. 0 = markers fade in from nothing instead of popping in.")
+        slider("Fade Curve", settings, "fade_curve", 0.5, 4.0, "%.1f",
+            "Shape of the fade. 1 = even. Higher = distant markers stay faint for longer and "
+            .. "strengthen late, close to Fully Visible Within. Lower = they strengthen early.")
         imgui.tree_pop()
     end
 

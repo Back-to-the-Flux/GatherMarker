@@ -1,0 +1,13 @@
+{
+  "name": "gathermarker-icon-tools",
+  "private": true,
+  "description": "Builds GatherMarker's PNG marker icons from game-icons.net SVGs. Dev-only; not part of the released mod.",
+  "type": "module",
+  "scripts": {
+    "build": "node build-icons.mjs",
+    "fetch": "node build-icons.mjs --fetch"
+  },
+  "devDependencies": {
+    "@resvg/resvg-js": "2.6.2"
+  }
+}

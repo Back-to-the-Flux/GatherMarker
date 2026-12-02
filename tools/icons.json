@@ -1,0 +1,21 @@
+{
+  "source": "https://github.com/game-icons/icons",
+  "commit": "82d948812bfe3f269ef8f731dcdb07b08160edc4",
+  "sizes": [24, 48, 96],
+  "icons": [
+    { "name": "skull",   "author": "lorc",       "slug": "broken-skull",   "title": "Broken skull" },
+    { "name": "token",   "author": "lorc",       "slug": "crown-coin",     "title": "Crown coin", "style": "token" },
+    { "name": "chest",   "author": "delapouite", "slug": "chest",          "title": "Chest" },
+    { "name": "crystal", "author": "lorc",       "slug": "crystal-growth", "title": "Crystal growth" },
+    { "name": "sack",    "author": "lorc",       "slug": "swap-bag",       "title": "Swap bag" },
+    { "name": "debris",  "author": "delapouite", "slug": "stone-pile",     "title": "Stone pile" },
+    { "name": "leaf",    "author": "delapouite", "slug": "herbs-bundle",   "title": "Herbs bundle" },
+    { "name": "flower",  "author": "lorc",       "slug": "daisy",          "title": "Daisy" },
+    { "name": "fruit",   "author": "lorc",       "slug": "grapes",         "title": "Grapes" },
+    { "name": "root",    "author": "delapouite", "slug": "potato",         "title": "Potato" },
+    { "name": "bark",    "author": "delapouite", "slug": "log",            "title": "Log" },
+    { "name": "bones",   "author": "lorc",       "slug": "crossed-bones",  "title": "Crossed bones" },
+    { "name": "fish",    "author": "delapouite", "slug": "double-fish",    "title": "Double fish" },
+    { "name": "beetle",  "author": "lorc",       "slug": "gold-scarab",    "title": "Gold scarab" }
+  ]
+}
